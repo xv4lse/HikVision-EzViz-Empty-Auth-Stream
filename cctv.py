@@ -188,7 +188,7 @@ def build_grid(srcs, output=None, live=True):
     """ffmpeg xstack tiles all streams into a single window / file."""
     need("ffmpeg")
     n = len(srcs)
-    if n == 0: sys.exit("[!] tidak ada CCTV ditemukan.")
+    if n == 0: sys.exit("[!] no CCTV found.")
     cols = int(n ** 0.5) + (1 if int(n ** 0.5) ** 2 < n else 0)
     rows = (n + cols - 1) // cols
 
@@ -574,12 +574,12 @@ PTZ_DIR = {
 
 def ptz(ip, direction):
     if not PASS:
-        print("[i] kontrol PTZ butuh kredensial: set CCTV_USER + CCTV_PASS (verification code).")
+        print("[i] PTZ control needs credentials: set CCTV_USER + CCTV_PASS (verification code).")
     if direction in ("stop",):
         body = f'<Stop xmlns="http://www.onvif.org/ver20/ptz/wsdl"><ProfileToken>{{PROFILE_TOKEN}}</ProfileToken><PanTilt>true</PanTilt><Zoom>true</Zoom></Stop>'
     else:
         vel = PTZ_DIR.get(direction)
-        if not vel: sys.exit(f"[!] arah tidak dikenal: {direction}")
+        if not vel: sys.exit(f"[!] unknown direction: {direction}")
         body = f'<ContinuousMove xmlns="http://www.onvif.org/ver20/ptz/wsdl"><ProfileToken>{{PROFILE_TOKEN}}</ProfileToken>{vel}</ContinuousMove>'
     
     r, token, endpoint = _try_onvif_ptz(ip, body)
@@ -607,9 +607,9 @@ def preset(ip, action, token="1"):
 
 def control_mode(cams):
     target = cams[0] if cams else None
-    print("interactive control (kamera pertama). kunci:")
+    print("interactive control (first camera). keys:")
     print("  arrow/pan: j/k/h/l (turun/atas/kiri/kanan)  z=zoom in  x=zoom out  s=stop")
-    print("  snap=n  record toggle=r  quit=q   (kontrol PTZ butuh CCTV_PASS)")
+    print("  snap=n  record toggle=r  quit=q   (PTZ control needs CCTV_PASS)")
     print("video grid tetap berjalan di window lain. ketik kunci + enter.\n")
     while True:
         try: k = input("> ").strip().lower()
@@ -629,10 +629,10 @@ def main():
 
     mode = args[0] if args and args[0] in ("save", "snap", "control", "ptz", "preset", "web") else None
 
-    print("[*] mencari semua CCTV di jaringan...", file=sys.stderr)
+    print("[*] scanning for CCTV on network...", file=sys.stderr)
     cams, cam_info = discover_cams()
     if not cams:
-        sys.exit("[!] tidak ada CCTV ditemukan (RTSP 554 + empty-auth bypass).")
+        sys.exit("[!] no CCTV found (RTSP 554 + empty-auth bypass).")
     
     # populate globals for web mode
     global _cams, _cam_info
@@ -644,7 +644,7 @@ def main():
         _cam_paths[ip] = path
         print(f"[+] {ip} -> {brand} ({path})", file=sys.stderr)
     
-    print(f"[+] {len(cams)} kamera: {', '.join(cams)}", file=sys.stderr)
+    print(f"[+] {len(cams)} cameras: {', '.join(cams)}", file=sys.stderr)
 
     if mode == "web":
         port = 8080
