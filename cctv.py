@@ -21,8 +21,12 @@ credentials (only needed for CONTROL, not video), via env:
   CCTV_USER=admin CCTV_PASS=****   python3 cctv.py ptz left
 
 requires: ffmpeg (video). ffplay for live window. python3 stdlib only otherwise.
+
+web mode:
+  python3 cctv.py web              # starts web server on http://0.0.0.0:8080
+  python3 cctv.py web --port 9000  # custom port
 """
-import socket, select, re, sys, os, subprocess, shutil, threading, ipaddress, base64, hashlib, time
+import socket, select, re, sys, os, subprocess, shutil, threading, ipaddress, base64, hashlib, time, json, urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -59,6 +63,10 @@ RTSP_PATHS_BY_BRAND = {
     "hikvision": HIKVISION_RTSP_PATHS,
     "auto": DAHUA_RTSP_PATHS + HIKVISION_RTSP_PATHS,
 }
+
+# globals populated by discover_cams()
+_cams = []
+_cam_info = {}
 
 # ----------------------------- network discovery -----------------------------
 
@@ -223,6 +231,283 @@ def snap(ip, out=None):
         print(f"[+] {ip} -> {out} ({os.path.getsize(out)} bytes)"); return True
     print(f"[!] {ip} no frame"); return False
 
+# ----------------------------- web MJPEG streaming -----------------------------
+
+_mjpeg_processes = {}  # ip -> (proc, stdout_pipe)
+_mjpeg_clients = {}    # ip -> set of client queues
+
+def _start_mjpeg_stream(ip):
+    """Start ffmpeg process outputting MJPEG for a camera."""
+    if ip in _mjpeg_processes:
+        return
+    src = src_for(ip)
+    cmd = [
+        "ffmpeg", "-loglevel", "error", "-rtsp_transport", "tcp",
+        "-i", src,
+        "-f", "mpjpeg", "-q:v", "5", "-r", "15", "-"
+    ]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    _mjpeg_processes[ip] = (proc, proc.stdout)
+    _mjpeg_clients[ip] = set()
+    print(f"[web] MJPEG stream started for {ip}")
+
+def _stop_mjpeg_stream(ip):
+    if ip in _mjpeg_processes:
+        proc, _ = _mjpeg_processes.pop(ip)
+        proc.terminate()
+        try: proc.wait(timeout=2)
+        except: proc.kill()
+        _mjpeg_clients.pop(ip, None)
+        print(f"[web] MJPEG stream stopped for {ip}")
+
+def _mjpeg_reader(ip):
+    """Background thread reading MJPEG frames and broadcasting to clients."""
+    if ip not in _mjpeg_processes:
+        return
+    _, stdout = _mjpeg_processes[ip]
+    boundary = b"--ffmpeg"
+    buffer = b""
+    while ip in _mjpeg_processes:
+        try:
+            chunk = stdout.read(8192)
+            if not chunk:
+                break
+            buffer += chunk
+            # find complete MJPEG frames (boundary separated)
+            while boundary in buffer:
+                frame_end = buffer.find(boundary, len(boundary))
+                if frame_end == -1:
+                    break
+                frame = buffer[:frame_end]
+                buffer = buffer[frame_end:]
+                # broadcast to all clients
+                for q in list(_mjpeg_clients.get(ip, set())):
+                    try:
+                        q.put_nowait(frame)
+                    except:
+                        _mjpeg_clients[ip].discard(q)
+        except Exception:
+            break
+
+# ----------------------------- web server -----------------------------
+
+WEB_HTML = """
+<!DOCTYPE html>
+<html>
+<head>
+  <title>CCTV Grid</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: #111; color: #eee; font-family: system-ui, sans-serif; min-height: 100vh; }
+    header { padding: 1rem; background: #1a1a1a; border-bottom: 1px solid #333; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.5rem; }
+    h1 { font-size: 1.25rem; font-weight: 600; }
+    .controls { display: flex; gap: 0.5rem; flex-wrap: wrap; }
+    button { padding: 0.5rem 1rem; background: #2a2a2a; border: 1px solid #444; color: #eee; border-radius: 4px; cursor: pointer; font-size: 0.875rem; }
+    button:hover { background: #333; border-color: #555; }
+    button:active { background: #444; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 1rem; padding: 1rem; }
+    .cam { background: #000; border: 1px solid #333; border-radius: 8px; overflow: hidden; display: flex; flex-direction: column; }
+    .cam-header { padding: 0.5rem; background: #1a1a1a; border-bottom: 1px solid #333; display: flex; justify-content: space-between; align-items: center; font-size: 0.875rem; }
+    .cam-header .ip { font-family: monospace; color: #aaa; }
+    .cam-header .brand { color: #4ade80; font-weight: 500; text-transform: capitalize; }
+    .cam-img { width: 100%; aspect-ratio: 16/9; object-fit: cover; background: #000; display: block; }
+    .cam-img.loading { opacity: 0.5; }
+    .ptz-controls { display: grid; grid-template-areas: ". up ." "left stop right" ". down ."; gap: 0.25rem; padding: 0.5rem; justify-content: center; }
+    .ptz-btn { width: 48px; height: 48px; background: #2a2a2a; border: 1px solid #444; color: #eee; border-radius: 4px; cursor: pointer; display: flex; align-items: center; justify-content: center; font-size: 1.25rem; }
+    .ptz-btn:hover { background: #333; }
+    .ptz-btn:active { background: #444; }
+    .ptz-up { grid-area: up; }
+    .ptz-down { grid-area: down; }
+    .ptz-left { grid-area: left; }
+    .ptz-right { grid-area: right; }
+    .ptz-stop { grid-area: stop; }
+    .ptz-zoomin { grid-area: zoomin; }
+    .ptz-zoomout { grid-area: zoomout; }
+    @media (max-width: 600px) {
+      .grid { grid-template-columns: 1fr; }
+      .ptz-btn { width: 40px; height: 40px; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>CCTV Grid</h1>
+    <div class="controls">
+      <button id="refreshBtn">Refresh Cams</button>
+      <button id="fullscreenBtn">Fullscreen Grid</button>
+    </div>
+  </header>
+  <div class="grid" id="grid"></div>
+  <script>
+    const grid = document.getElementById('grid');
+    let cams = [];
+    let ptzTarget = null;
+
+    async function loadCams() {
+      const res = await fetch('/api/cams');
+      cams = await res.json();
+      render();
+    }
+
+    function render() {
+      grid.innerHTML = '';
+      cams.forEach(cam => {
+        const div = document.createElement('div');
+        div.className = 'cam';
+        div.innerHTML = `
+          <div class="cam-header">
+            <span class="ip">${cam.ip}</span>
+            <span class="brand">${cam.brand}</span>
+          </div>
+          <img class="cam-img loading" src="/stream/${cam.ip}" alt="${cam.ip}" onload="this.classList.remove('loading')" onerror="this.style.display='none'; this.nextElementSibling.style.display='block'">
+          <div style="display:none; padding:2rem; text-align:center; color:#666;">Stream failed</div>
+          <div class="ptz-controls">
+            <button class="ptz-btn ptz-up" data-dir="up" title="Tilt Up">&#9650;</button>
+            <button class="ptz-btn ptz-down" data-dir="down" title="Tilt Down">&#9660;</button>
+            <button class="ptz-btn ptz-left" data-dir="left" title="Pan Left">&#9664;</button>
+            <button class="ptz-btn ptz-stop" data-dir="stop" title="Stop">&#9723;</button>
+            <button class="ptz-btn ptz-right" data-dir="right" title="Pan Right">&#9654;</button>
+            <button class="ptz-btn ptz-zoomin" data-dir="zoomin" title="Zoom In">+</button>
+            <button class="ptz-btn ptz-zoomout" data-dir="zoomout" title="Zoom Out">-</button>
+          </div>
+        `;
+        grid.appendChild(div);
+        // PTZ buttons
+        div.querySelectorAll('.ptz-btn').forEach(btn => {
+          btn.addEventListener('click', () => doPTZ(cam.ip, btn.dataset.dir));
+        });
+      });
+    }
+
+    async function doPTZ(ip, dir) {
+      const res = await fetch('/api/ptz', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ip, direction: dir})
+      });
+      const data = await res.json();
+      console.log('PTZ:', data);
+    }
+
+    document.getElementById('refreshBtn').addEventListener('click', loadCams);
+    document.getElementById('fullscreenBtn').addEventListener('click', () => {
+      if (!document.fullscreenElement) {
+        document.body.requestFullscreen();
+      } else {
+        document.exitFullscreen();
+      }
+    });
+
+    loadCams();
+    setInterval(loadCams, 30000); // auto-refresh every 30s
+  </script>
+</body>
+</html>
+"""
+
+class CCTVHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+
+        if path == "/" or path == "/index.html":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(WEB_HTML.encode())
+            return
+
+        if path == "/api/cams":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            data = [{"ip": ip, "brand": _cam_info.get(ip, ("unknown", ""))[0]} for ip in _cams]
+            self.wfile.write(json.dumps(data).encode())
+            return
+
+        if path.startswith("/stream/"):
+            ip = path.split("/stream/")[1]
+            if ip not in _cams:
+                self.send_response(404); self.end_headers(); return
+            _start_mjpeg_stream(ip)
+            self.send_response(200)
+            self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=ffmpeg")
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            # client queue
+            import queue
+            q = queue.Queue(maxsize=5)
+            _mjpeg_clients[ip].add(q)
+            try:
+                while True:
+                    frame = q.get(timeout=10)
+                    self.wfile.write(b"--ffmpeg\r\n")
+                    self.wfile.write(frame)
+                    self.wfile.write(b"\r\n")
+            except (BrokenPipeError, ConnectionResetError, queue.Empty):
+                pass
+            finally:
+                _mjpeg_clients[ip].discard(q)
+            return
+
+        if path == "/api/snapshot":
+            # snapshot all cams
+            results = {}
+            for ip in _cams:
+                out = f"snap_{ip}.jpg"
+                ok = snap(ip, out)
+                results[ip] = {"ok": ok, "file": out if ok else None}
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(results).encode())
+            return
+
+        self.send_response(404)
+        self.end_headers()
+
+    def do_POST(self):
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/api/ptz":
+            length = int(self.headers.get("Content-Length", 0))
+            body = self.rfile.read(length).decode()
+            try:
+                data = json.loads(body)
+                ip = data.get("ip")
+                direction = data.get("direction")
+                if ip in _cams and direction:
+                    ptz(ip, direction)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"ok": true}')
+                    return
+            except Exception as e:
+                pass
+            self.send_response(400)
+            self.end_headers()
+            return
+        self.send_response(404)
+        self.end_headers()
+
+    def log_message(self, fmt, *args):
+        # suppress default log
+        pass
+
+def run_web_server(port=8080):
+    """Start the web server."""
+    server = ThreadingHTTPServer(("0.0.0.0", port), CCTVHandler)
+    print(f"[web] Server running at http://0.0.0.0:{port}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        for ip in list(_mjpeg_processes.keys()):
+            _stop_mjpeg_stream(ip)
+        server.shutdown()
+
 # ----------------------------- ONVIF control (needs auth) -----------------------------
 
 # Profile tokens to try (Hikvision uses numeric, Dahua uses Profile_N)
@@ -342,12 +627,17 @@ def main():
     if args and args[0] in ("-h", "--help"):
         print(__doc__); return
 
-    mode = args[0] if args and args[0] in ("save", "snap", "control", "ptz", "preset") else None
+    mode = args[0] if args and args[0] in ("save", "snap", "control", "ptz", "preset", "web") else None
 
     print("[*] mencari semua CCTV di jaringan...", file=sys.stderr)
     cams, cam_info = discover_cams()
     if not cams:
         sys.exit("[!] tidak ada CCTV ditemukan (RTSP 554 + empty-auth bypass).")
+    
+    # populate globals for web mode
+    global _cams, _cam_info
+    _cams = cams
+    _cam_info = cam_info
     
     # populate shim paths
     for ip, (brand, path) in cam_info.items():
@@ -355,6 +645,14 @@ def main():
         print(f"[+] {ip} -> {brand} ({path})", file=sys.stderr)
     
     print(f"[+] {len(cams)} kamera: {', '.join(cams)}", file=sys.stderr)
+
+    if mode == "web":
+        port = 8080
+        if "--port" in args:
+            try:
+                port = int(args[args.index("--port") + 1])
+            except: pass
+        run_web_server(port); return
 
     if mode == "ptz":
         direction = args[1] if len(args) > 1 else "left"
